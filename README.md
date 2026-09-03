@@ -29,7 +29,7 @@ install -m 700 scripts/codex-pair ~/.local/bin/codex-pair
 可以用隐藏输入写入密钥，避免把密钥放进 shell history：
 
 ```bash
-codex-pair set-key 50.168
+codex-pair set-key primary
 ```
 
 也可以通过环境变量改变目录：
@@ -44,9 +44,9 @@ export CODEX_PAIR_BACKUP_ROOT="$HOME/.config/codex-pair/backups"
 ```bash
 codex-pair list
 codex-pair status
-codex-pair switch 50.168
-codex-pair switch 50.220
-codex-pair switch fdm
+codex-pair switch primary
+codex-pair switch backup
+codex-pair switch vendor-c
 ```
 
 `list` 只显示 profile 名称、就绪状态、provider 和配置中的 base URL，永远不会显示
