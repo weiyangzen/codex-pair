@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# codex-pair intentionally keeps provider credentials outside the repository.
+# A profile is a directory containing a matching config.toml and auth.json.
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+PROFILE_ROOT="${CODEX_PAIR_PROFILES:-$CODEX_HOME/pair-profiles}"
+BACKUP_ROOT="${CODEX_PAIR_BACKUP_ROOT:-$CODEX_HOME/backups}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  codex-pair status
+  codex-pair list
+  codex-pair switch <profile>
+  codex-pair set-key <profile>
+
+Environment:
+  CODEX_HOME               Active Codex home (default: ~/.codex)
+  CODEX_PAIR_PROFILES      Profile directory (default: ~/.codex/pair-profiles)
+  CODEX_PAIR_BACKUP_ROOT   Switch snapshots (default: ~/.codex/backups)
+
+Profile layout:
+  $CODEX_PAIR_PROFILES/<name>/config.toml
+  $CODEX_PAIR_PROFILES/<name>/auth.json
+
+The profile name may contain only letters, digits, '.', '_' and '-'.
+set-key reads the key without displaying it and never accepts a key argument.
+EOF
+}
+
+die() {
+  printf 'codex-pair: %s\n' "$*" >&2
+  exit 1
+}
+
+validate_name() {
+  local name="$1"
+  [[ -n "$name" && "$name" != "." && "$name" != ".." ]] || die "invalid profile name"
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid profile name: $name"
+}
+
+profile_dir() {
+  local name="$1"
+  validate_name "$name"
+  printf '%s/%s\n' "${PROFILE_ROOT%/}" "$name"
+}
+
+base_url_of() {
+  local file="$1"
+  awk -F '"' '/^[[:space:]]*base_url[[:space:]]*=/{print $2; exit}' "$file"
+}
+
+provider_name_of() {
+  local file="$1"
+  awk -F '"' '/^[[:space:]]*name[[:space:]]*=/{print $2; exit}' "$file"
+}
+
+auth_is_ready() {
+  local file="$1"
+  [[ -f "$file" ]] || return 1
+
+  if command -v jq >/dev/null 2>&1; then
+    jq -e 'type == "object" and ((.OPENAI_API_KEY // "") | type == "string") and ((.OPENAI_API_KEY // "") | length > 0)' \
+      "$file" >/dev/null 2>&1
+    return $?
+  fi
+
+  # Keep a conservative fallback for hosts without jq. It deliberately does
+  # not print or expose the value.
+  grep -Eq '"OPENAI_API_KEY"[[:space:]]*:[[:space:]]*"[^"[:space:]][^"]*"' "$file"
+}
+
+file_digest() {
+  local file="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+pair_state() {
+  local dir="$1"
+  [[ -s "$dir/config.toml" ]] || { printf 'missing-config'; return; }
+  [[ -s "$dir/auth.json" ]] || { printf 'missing-auth'; return; }
+  auth_is_ready "$dir/auth.json" || { printf 'invalid-auth'; return; }
+  printf 'ready'
+}
+
+is_active() {
+  local dir="$1"
+  [[ -s "$CODEX_HOME/config.toml" && -s "$CODEX_HOME/auth.json" ]] || return 1
+  [[ "$(file_digest "$CODEX_HOME/config.toml")" == "$(file_digest "$dir/config.toml")" ]] || return 1
+  [[ "$(file_digest "$CODEX_HOME/auth.json")" == "$(file_digest "$dir/auth.json")" ]]
+}
+
+status() {
+  local config="$CODEX_HOME/config.toml"
+  local auth="$CODEX_HOME/auth.json"
+  [[ -s "$config" ]] || die "current config is missing: $config"
+  [[ -s "$auth" ]] || die "current auth is missing: $auth"
+
+  printf 'current base_url: %s\n' "$(base_url_of "$config")"
+  printf 'current provider: %s\n' "$(provider_name_of "$config")"
+  if auth_is_ready "$auth"; then
+    printf 'auth status:      configured (value hidden)\n'
+  else
+    printf 'auth status:      missing/invalid\n'
+  fi
+}
+
+list_profiles() {
+  local dir name state active url provider found=0
+  printf '%-3s %-20s %-14s %-20s %s\n' '*' 'profile' 'state' 'provider' 'base_url'
+  [[ -d "$PROFILE_ROOT" ]] || {
+    printf '%-3s %-20s %-14s %-20s %s\n' '-' '(none)' 'directory-missing' '-' "$PROFILE_ROOT"
+    return 0
+  }
+
+  while IFS= read -r -d '' dir; do
+    found=1
+    name="${dir##*/}"
+    state="$(pair_state "$dir")"
+    active=' '
+    if [[ "$state" == ready ]] && is_active "$dir"; then active='*'; fi
+    provider='-'
+    url='-'
+    if [[ -s "$dir/config.toml" ]]; then
+      provider="$(provider_name_of "$dir/config.toml")"
+      url="$(base_url_of "$dir/config.toml")"
+      [[ -n "$provider" ]] || provider='-'
+      [[ -n "$url" ]] || url='-'
+    fi
+    printf '%-3s %-20s %-14s %-20s %s\n' "$active" "$name" "$state" "$provider" "$url"
+  done < <(find "$PROFILE_ROOT" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z)
+
+  if [[ "$found" -eq 0 ]]; then
+    printf '%-3s %-20s %-14s %-20s %s\n' '-' '(none)' 'no-profiles' '-' "$PROFILE_ROOT"
+  fi
+}
+
+require_pair() {
+  local dir="$1"
+  [[ -d "$dir" ]] || die "profile directory is missing: $dir"
+  [[ -s "$dir/config.toml" ]] || die "profile config is missing: $dir/config.toml"
+  [[ -s "$dir/auth.json" ]] || die "profile auth is missing: $dir/auth.json"
+  auth_is_ready "$dir/auth.json" || die "profile auth is invalid: $dir/auth.json"
+}
+
+backup_current() {
+  local label="$1" stamp dest
+  [[ -s "$CODEX_HOME/config.toml" && -s "$CODEX_HOME/auth.json" ]] || \
+    die "current Codex pair is incomplete under $CODEX_HOME"
+
+  mkdir -p "$BACKUP_ROOT"
+  chmod 700 "$BACKUP_ROOT"
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  dest="$BACKUP_ROOT/pre-switch-${label}-${stamp}-$$"
+  mkdir -m 700 "$dest"
+  cp -p "$CODEX_HOME/config.toml" "$CODEX_HOME/auth.json" "$dest/"
+  chmod 600 "$dest/config.toml" "$dest/auth.json"
+  printf '%s\n' "$dest"
+}
+
+switch_profile() {
+  local name="$1" dir saved staging=''
+  dir="$(profile_dir "$name")"
+  require_pair "$dir"
+  saved="$(backup_current "$name")"
+
+  mkdir -p "$CODEX_HOME"
+  staging="$(mktemp -d "${CODEX_HOME%/}/.codex-pair.XXXXXX")"
+  cleanup_staging() {
+    [[ -n "$staging" && -d "$staging" ]] && rm -rf -- "$staging"
+  }
+  trap cleanup_staging EXIT HUP INT TERM
+  cp -p "$dir/config.toml" "$staging/config.toml"
+  cp -p "$dir/auth.json" "$staging/auth.json"
+  chmod 600 "$staging/config.toml" "$staging/auth.json"
+  mv -f "$staging/config.toml" "$CODEX_HOME/config.toml"
+  mv -f "$staging/auth.json" "$CODEX_HOME/auth.json"
+  chmod 600 "$CODEX_HOME/config.toml" "$CODEX_HOME/auth.json"
+  staging=''
+  trap - EXIT HUP INT TERM
+
+  printf 'switched to:      %s\n' "$name"
+  printf 'base_url:         %s\n' "$(base_url_of "$CODEX_HOME/config.toml")"
+  printf 'saved previous:   %s\n' "${saved#"$CODEX_HOME/"}"
+}
+
+set_key() {
+  local name="$1" dir key='' tmp=''
+  dir="$(profile_dir "$name")"
+  [[ -s "$dir/config.toml" ]] || die "profile config is missing: $dir/config.toml"
+
+  if [[ -t 0 ]]; then
+    printf 'API key for %s (input hidden): ' "$name" >&2
+    IFS= read -r -s key || true
+    printf '\n' >&2
+  else
+    IFS= read -r key || true
+  fi
+  key="${key%$'\r'}"
+  [[ -n "$key" ]] || die 'refusing to save an empty API key'
+
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  tmp="$(mktemp "${dir%/}/auth.json.XXXXXX")"
+  trap '[[ -n "${tmp:-}" && -f "$tmp" ]] && rm -f -- "$tmp"' EXIT HUP INT TERM
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$key" | jq -Rs '{OPENAI_API_KEY: rtrimstr("\n")}' > "$tmp"
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$key" | python3 -c 'import json,sys; print(json.dumps({"OPENAI_API_KEY": sys.stdin.read().rstrip("\n")}))' > "$tmp"
+  else
+    die 'jq or python3 is required to write auth.json safely'
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$dir/auth.json"
+  tmp=''
+  trap - EXIT HUP INT TERM
+  unset key
+  printf 'saved key for %s (value hidden)\n' "$name"
+}
+
+main() {
+  local cmd="${1:-status}"
+  case "$cmd" in
+    status)
+      [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+      status
+      ;;
+    list)
+      [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+      list_profiles
+      ;;
+    switch)
+      [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+      switch_profile "$2"
+      ;;
+    set-key)
+      [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+      set_key "$2"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
