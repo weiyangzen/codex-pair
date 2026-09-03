@@ -1,0 +1,13 @@
+# Replace only on the target machine. This placeholder must never be committed
+# with a routable URL or real credential.
+model_provider = "OpenAI"
+model = "gpt-5.6-sol"
+network_access = "enabled"
+disable_response_storage = true
+service_tier = "default"
+
+[model_providers.OpenAI]
+name = "Example provider"
+base_url = "https://codex-provider.example.invalid"
+wire_api = "responses"
+requires_openai_auth = true
