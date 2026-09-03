@@ -1,0 +1,11 @@
+# Runtime credentials and local profile material must never be committed.
+auth.json
+**/auth.json.*
+!examples/auth.json.example
+*.key
+*.token
+pair-profiles/
+backups/
+.codex/
+.env
+.DS_Store
