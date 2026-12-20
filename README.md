@@ -70,3 +70,7 @@ profile 名称只能包含字母、数字、`.`、`_` 和 `-`，从而避免路�
 - 切换后用非敏感的健康请求或最小 Codex 请求验证 endpoint 和凭据。
 
 详见 [docs/REDACTION.md](docs/REDACTION.md)。
+
+## License
+
+**MIT + No Claude (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** — see [`LICENSE`](LICENSE). Excludes Anthropic, PBC, Claude, Claude Code, and associated crawlers/proxies.
